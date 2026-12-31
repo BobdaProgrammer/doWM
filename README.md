@@ -6,14 +6,18 @@
 <p align="center">
     <a href="https://github.com/BobdaProgrammer/doWM/pulse" target="_blank"><img src="https://img.shields.io/github/last-commit/BobdaProgrammer/doWM?style=for-the-badge&logo=github&color=7dc4e4&logoColor=D9E0EE&labelColor=302D41"></a>
     <a href="https://github.com/BobdaProgrammer/doWM/stargazers" target="_blank"><img src="https://img.shields.io/github/stars/BobdaProgrammer/doWM?style=for-the-badge&logo=apachespark&color=eed49f&logoColor=D9E0EE&labelColor=302D41"></a>
-</p><p align="center">
+</p>
+<p align="center">
       <a href="https://visitorbadge.io/status?path=https%3A%2F%2Fgithub.com%2FBobdaProgrammer%2FdoWM"><img src="https://api.visitorbadge.io/api/visitors?path=https%3A%2F%2Fgithub.com%2FBobdaProgrammer%2FdoWM&label=visitors&labelColor=%23ff8a65&countColor=%23111133" /></a>
       <a href="https://github.com/BobdaProgrammer/doWM/issues" target="_blank">
       <img alt="Issues" src="https://img.shields.io/github/issues/BobdaProgrammer/doWM?style=for-the-badge&logo=bilibili&color=F5E0DC&logoColor=D9E0EE&labelColor=302D41" />
     </a>
        <a href="https://github.com/BobdaProgrammer/doWM/blob/main/LICENSE" target="_blank">
       <img alt="License" src="https://img.shields.io/github/license/BobdaProgrammer/doWM?style=for-the-badge&logo=starship&color=ee999f&logoColor=D9E0EE&labelColor=302D41" />
-    </a>
+    </a>   
+</p>
+<p align="center">      
+<a href='https://ko-fi.com/Z8Z3WOCI2' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi5.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
 </p>
 
 ## Contents
@@ -34,14 +38,14 @@ I highly recommend that if you have any questions that aren't issue related, you
 
 ## screenshots
 <div align="center">
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/gruvbox.png?raw=true" width="500px">
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/pinkgradient.png?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/gruvbox.avif?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/pinkgradient.avif?raw=true" width="500px">
 
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/8windowsweirdlayout.png?raw=true" width="500px">
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/fabricnotification.png?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/8windowsweirdlayout.avif?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/fabricnotification.avif?raw=true" width="500px">
 
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/musicwithnotification.png?raw=true" width="500px">
-<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/workspaceviewergruvbox.png?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/musicwithnotification.avif?raw=true" width="500px">
+<img src="https://github.com/BobdaProgrammer/doWM-web/blob/main/images/workspaceviewergruvbox.avif?raw=true" width="500px">
 </div>
 
 -------------
@@ -199,9 +203,6 @@ For an example config, look at [/exampleConfig](https://github.com/BobdaProgramm
 ## Monitors
 doWM supports multiple monitors and you can see how to configure them in the configuration section. Each monitor has 10 workspaces and are independent of the other monitors unless you drag a window between them, it will then move it to the other monitor.
 
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=BobdaProgrammer/doWM&type=Timeline)](https://www.star-history.com/#BobdaProgrammer/doWM&Timeline)
 
 ## progress
 - [x] move/resize
