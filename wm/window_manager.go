@@ -136,6 +136,7 @@ type WindowManager struct {
 	mod           uint16
 	windows       map[xproto.Window]*Window
 	crtcToMonitor map[randr.Crtc]*Monitor
+	ignoredUnmaps map[xproto.Window]struct{}
 }
 
 func (wm *WindowManager) cursor() { //nolint:unused
@@ -367,6 +368,7 @@ func Create() (*WindowManager, error) {
 		atoms:         map[string]xproto.Atom{},
 		windows:       map[xproto.Window]*Window{},
 		crtcToMonitor: crtcToMonitor,
+		ignoredUnmaps: map[xproto.Window]struct{}{},
 	}, nil
 }
 
@@ -649,18 +651,17 @@ func (wm *WindowManager) positionMonitors() {
 		if err != nil {
 			continue
 		}
-		if info.Width == 0 || info.Height == 0 {
+		if info.Width == 0 || info.Height == 0 || info.Mode == 0 {
 			continue
 		}
 
-		if len(wm.config.Monitors) == count {
-			break
+		var X, Y int
+		if len(wm.config.Monitors) < count {
+			X, Y = int(wm.monitors[len(wm.monitors)-1].X+int16(wm.monitors[len(wm.monitors)-1].Width)), int(wm.monitors[len(wm.monitors)-1].Y)
+		} else {
+			X, Y = wm.config.Monitors[i].X, wm.config.Monitors[i].Y
 		}
-		X, Y := wm.config.Monitors[i].X, wm.config.Monitors[i].Y
 
-		if info.Width == 0 || info.Height == 0 {
-			continue
-		}
 		randr.SetCrtcConfig(wm.conn, crtc, 0, 0, int16(X), int16(Y), info.Mode, info.Rotation, info.Outputs)
 		wm.monitors[count].X = int16(X)
 		wm.monitors[count].Y = int16(Y)
@@ -920,6 +921,8 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 					wm.currMonitor = &wm.monitors[i]
 					wm.setNetClientList()
 					wm.setNetWorkArea()
+					wm.broadcastWorkspace(wm.currMonitor.workspaceIndex)
+					break
 				}
 			}
 		}
@@ -971,21 +974,8 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 			}
 
 			if endmon != nil && startmon != endmon {
-				orx := wm.windows[ev.Child].X - int(startmon.X)
-				ory := wm.windows[ev.Child].Y - int(startmon.Y)
-				wm.currMonitor.CurrWorkspace.windowList = append(wm.currMonitor.CurrWorkspace.windowList, &Window{
-					id:     ev.Child,
-					X:      int(endmon.X) + orx,
-					Y:      int(endmon.Y) + ory,
-					Width:  wm.windows[ev.Child].Width,
-					Height: wm.windows[ev.Child].Height,
-					Client: ev.Child,
-				})
-				remove(&startmon.CurrWorkspace.windowList, ev.Child)
-				wm.currMonitor = startmon
-				wm.fitToLayout()
-				wm.currMonitor = endmon
-				wm.fitToLayout()
+				// if the window has been moved and released onto a new monitor then move it to that monitor
+				wm.moveWindowToMonitor(startmon, endmon, ev.Child)
 			}
 			if wm.currMonitor.tiling {
 				found := false
@@ -1021,6 +1011,7 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 			for _, mon := range wm.monitors {
 				if ev.RootX >= mon.X && ev.RootX <= mon.X+int16(mon.Width) && ev.RootY >= mon.Y && ev.RootY <= mon.Y+int16(mon.Height) {
 					wm.currMonitor = &mon
+					break
 				}
 			}
 
@@ -1337,77 +1328,38 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 								}
 							}
 						case "focus-window-right":
-							if wm.currMonitor.CurrWorkspace.tiling {
-								currWindow := ev.Child
-							focusRight:
-								for i := range wm.currMonitor.CurrWorkspace.windowList {
-									if currWindow == wm.currMonitor.CurrWorkspace.windowList[i].id {
-										if i == len(wm.currMonitor.CurrWorkspace.windowList)-1 {
-											if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[0].id); err != nil {
-												slog.Error("Couldn't move pointer to window", "error:", err)
-											}
-										} else {
-											if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[i+1].id); err != nil {
-												slog.Error("Couldn't move pointer to window", "error:", err)
-											}
-										}
-										break focusRight
-									}
-								}
-							}
+							wm.changeFocusWindow(true, ev)
 						case "focus-window-left":
-							if wm.currMonitor.CurrWorkspace.tiling {
-								currWindow := ev.Child
-							focusLeft:
-								for i := range wm.currMonitor.CurrWorkspace.windowList {
-									if currWindow == wm.currMonitor.CurrWorkspace.windowList[i].id {
-										if i == 0 {
-											err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[len(wm.currMonitor.CurrWorkspace.windowList)-1].id)
-											if err != nil {
-												slog.Error("Couldn't move pointer to window", "error:", err)
-											}
-										} else {
-											if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[i-1].id); err != nil {
-												slog.Error("Couldn't move pointer to window", "error:", err)
-											}
-										}
-										break focusLeft
-									}
-								}
-							}
+							wm.changeFocusWindow(false, ev)
 						case "focus-workspace-left":
 							wm.switchWorkspace(wm.currMonitor.workspaceIndex - 1)
 						case "focus-workspace-right":
 							wm.switchWorkspace(wm.currMonitor.workspaceIndex + 1)
+						case "move-window-next-monitor":
+							index := wm.getNextOrPrevMonitor(true)
+							if index != -1 {
+								wm.moveWindowToMonitor(wm.currMonitor, &wm.monitors[index], ev.Child)
+								wm.currMonitor = &wm.monitors[index]
+								fmt.Println("===============================================================", index)
+								wm.pointerToWindow(ev.Child)
+							}
+						case "move-window-previous-monitor":
+							index := wm.getNextOrPrevMonitor(false)
+							if index != -1 {
+								wm.moveWindowToMonitor(wm.currMonitor, &wm.monitors[index], ev.Child)
+								wm.currMonitor = &wm.monitors[index]
+								wm.pointerToWindow(ev.Child)
+							}
 						case "focus-next-monitor":
 							//Switch to next monitor along
-							index := -1
-							for i := range wm.monitors {
-								if &wm.monitors[i] == wm.currMonitor {
-									index = i + 1
-									if i == len(wm.monitors)-1 {
-										index = 0
-									}
-									break
-								}
-							}
-
+							index := wm.getNextOrPrevMonitor(true)
 							if index != -1 {
 								mon := &wm.monitors[index]
 								wm.pointerToMonitor(mon)
 							}
 						case "focus-previous-monitor":
 							//Switch to previous monitor
-							index := -1
-							for i := range wm.monitors {
-								if &wm.monitors[i] == wm.currMonitor {
-									index = i - 1
-									if i == 0 {
-										index = len(wm.monitors) - 1
-									}
-									break
-								}
-							}
+							index := wm.getNextOrPrevMonitor(false)
 
 							if index != -1 {
 								mon := &wm.monitors[index]
@@ -1561,6 +1513,67 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 	}
 }
 
+func (wm *WindowManager) changeFocusWindow(right bool, ev xproto.KeyPressEvent) {
+	// reloop is what index should we loop to if we have reached the end of the current window list
+	reloop := 0
+	if !right {
+		reloop = len(wm.currMonitor.CurrWorkspace.windowList) - 1
+	}
+
+	// change is what we should change the index in the window list by each time
+	change := 1
+	if !right {
+		change = -1
+	}
+	currWindow := ev.Child
+	if currWindow == wm.root {
+		if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[reloop].id); err != nil {
+			slog.Error("Couldn't move pointer to window", "error:", err)
+		}
+		return
+	}
+	for i := range wm.currMonitor.CurrWorkspace.windowList {
+		if currWindow == wm.currMonitor.CurrWorkspace.windowList[i].id {
+			if (!right && i == 0) || (right && i == len(wm.currMonitor.CurrWorkspace.windowList)-1) {
+				err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[reloop].id)
+				if err != nil {
+					slog.Error("Couldn't move pointer to window", "error:", err)
+				}
+			} else {
+				if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[i+change].id); err != nil {
+					slog.Error("Couldn't move pointer to window", "error:", err)
+				}
+			}
+			return
+		}
+	}
+	if err := wm.pointerToWindow(wm.currMonitor.CurrWorkspace.windowList[reloop].id); err != nil {
+		slog.Error("Couldn't move pointer to window", "error:", err)
+	}
+}
+
+func (wm *WindowManager) getNextOrPrevMonitor(next bool) int {
+	index := -1
+	for i := range wm.monitors {
+		if (wm.monitors[i].crtc == wm.currMonitor.crtc) || (wm.monitors[i].X == wm.currMonitor.X && wm.monitors[i].Y == wm.currMonitor.Y) {
+			if next {
+				index = i + 1
+				if i == len(wm.monitors)-1 {
+					index = 0
+				}
+			} else {
+				index = i - 1
+				if i == 0 {
+					index = len(wm.monitors) - 1
+				}
+			}
+			break
+		}
+	}
+
+	return index
+}
+
 func (wm *WindowManager) resizeTiledX(increase bool, child xproto.Window, resize int) bool { //nolint:unparam
 	if resize == -1 {
 		resize = int(wm.config.Resize)
@@ -1628,6 +1641,27 @@ func (wm *WindowManager) resizeTiledX(increase bool, child xproto.Window, resize
 		return true
 	}
 	return false
+}
+
+func (wm *WindowManager) moveWindowToMonitor(startmon, endmon *Monitor, child xproto.Window) {
+	if _, ok := wm.windows[child]; !ok {
+		return
+	}
+	orx := wm.windows[child].X - int(startmon.X)
+	ory := wm.windows[child].Y - int(startmon.Y)
+	endmon.CurrWorkspace.windowList = append(endmon.CurrWorkspace.windowList, &Window{
+		id:     child,
+		X:      int(endmon.X) + orx,
+		Y:      int(endmon.Y) + ory,
+		Width:  wm.windows[child].Width,
+		Height: wm.windows[child].Height,
+		Client: child,
+	})
+	remove(&startmon.CurrWorkspace.windowList, child)
+	wm.currMonitor = startmon
+	wm.fitToLayout()
+	wm.currMonitor = endmon
+	wm.fitToLayout()
 }
 
 func (wm *WindowManager) resizeTiledY(increase bool, child xproto.Window, resize int) bool { //nolint:unparam
@@ -2027,6 +2061,7 @@ func (wm *WindowManager) toggleTiling() {
 func (wm *WindowManager) disableTiling() {
 	wm.currMonitor.CurrWorkspace.tiling = false
 	fmt.Println("DISABLED TILING")
+	// TODO: Don't allow windows to be floating off screen
 	// restore windows to there previous state (before tiling)
 	for _, window := range wm.currMonitor.CurrWorkspace.windowList {
 		wm.configureWindow(window.id, window.X, window.Y, window.Width, window.Height)
@@ -2281,6 +2316,7 @@ func (wm *WindowManager) switchWorkspace(workspace int) {
 
 	// unmap all windows in current workspace
 	for _, frame := range wm.currMonitor.CurrWorkspace.windowList {
+		wm.ignoreNextUnmap(frame.id)
 		xproto.UnmapWindowChecked(wm.conn, frame.id)
 	}
 
@@ -2523,10 +2559,18 @@ func (wm *WindowManager) findWindow(window xproto.Window) (bool, int, xproto.Win
 	return false, 0, 0
 }
 
+// call this immediately before any XUnmapWindow the WM itself issues
+func (wm *WindowManager) ignoreNextUnmap(win xproto.Window) {
+	wm.ignoredUnmaps[win] = struct{}{}
+}
+
 func (wm *WindowManager) onUnmapNotify(event xproto.UnmapNotifyEvent) {
-	if event.Event == wm.root {
-		slog.Info("Ignore UnmapNotify for reparented pre-existing window")
-		fmt.Println(event.Window)
+	// Ignore unmaps that the WM itself triggered (e.g. when switching workspaces or
+	// tearing down a frame) so we don't treat a self-triggered unmap as a client
+	// closing and remove/destroy the window a second time.
+	if _, ok := wm.ignoredUnmaps[event.Window]; ok {
+		delete(wm.ignoredUnmaps, event.Window)
+		slog.Info("Ignoring self-triggered unmap", "window", event.Window)
 		return
 	}
 
@@ -2547,12 +2591,23 @@ func (wm *WindowManager) onUnmapNotify(event xproto.UnmapNotifyEvent) {
 		}
 		wm.currMonitor.CurrWorkspace = &wm.currMonitor.Workspaces[index]
 		fmt.Println("IN WORKSPACE", index)
-		wm.unFrame(event.Window, false)
+		wm.removeWindowTracking(event.Window)
 		wm.currMonitor.CurrWorkspace = &wm.currMonitor.Workspaces[wm.currMonitor.workspaceIndex]
 		return
 	}
-	wm.unFrame(event.Window, false)
+	wm.removeWindowTracking(event.Window)
 	wm.fitToLayout()
+}
+
+// removeWindowTracking drops a window from the WM's bookkeeping without touching
+// the underlying X window. Use this when the client has already unmapped (or is
+// about to destroy) the window itself: destroying it again would surface a
+// BadWindow error to the client (e.g. Firefox). If the client goes on to destroy
+// the window, DestroyNotify / remDestroyedWin cleans up the rest.
+func (wm *WindowManager) removeWindowTracking(w xproto.Window) {
+	remove(&wm.currMonitor.CurrWorkspace.windowList, w)
+	delete(wm.windows, w)
+	wm.setNetClientList()
 }
 
 func (wm *WindowManager) remDestroyedWin(window xproto.Window) {
@@ -2583,6 +2638,7 @@ func (wm *WindowManager) remDestroyedWin(window xproto.Window) {
 }
 
 func (wm *WindowManager) unFrame(w xproto.Window, _ bool) {
+	wm.ignoreNextUnmap(w)
 	// if it is already unmapped then no need to do it again
 	err := xproto.UnmapWindowChecked(
 		wm.conn,

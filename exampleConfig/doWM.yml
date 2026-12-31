@@ -30,6 +30,9 @@ unactive-border-color: 0xf5a97f
 # border color for focused windows
 active-border-color: 0xed8796
 
+# If you try and switch to the workspace you are currently on, the window manager will switch to your previous used workspace
+workspace-auto-back-and-forth: true
+
 # define positions of monitors, 0 on the Y is the highest up and 0 on the X is the furthest to the left
 #
 # monitors:
