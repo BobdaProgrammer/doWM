@@ -299,7 +299,7 @@ func Create() (*WindowManager, error) {
 	monitors := []Monitor{}
 	crtcToMonitor := map[randr.Crtc]*Monitor{}
 
-	for i, crtc := range resources.Crtcs {
+	for _, crtc := range resources.Crtcs {
 		info, err := randr.GetCrtcInfo(X, crtc, 0).Reply()
 		if err != nil {
 			slog.Error("Couldn't get Crtc monitor info :(", "error:", err)
@@ -307,18 +307,22 @@ func Create() (*WindowManager, error) {
 		}
 
 		// Skip disabled CRTCs
-		if info.Width == 0 || info.Height == 0 {
+		if info.Width == 0 || info.Height == 0 || info.Mode == 0 {
 			continue
 		}
 
-		monitors = append(monitors, Monitor{})
-		monitors[i].X = info.X
-		monitors[i].Y = info.Y
-		monitors[i].Width = info.Width
-		monitors[i].Height = info.Height
-		monitors[i].crtc = crtc
-		crtcToMonitor[crtc] = &monitors[i]
+		mon := Monitor{}
+		mon.X = info.X
+		mon.Y = info.Y
+		mon.Width = info.Width
+		mon.Height = info.Height
+		mon.crtc = crtc
+		monitors = append(monitors, mon)
 		fmt.Println("X", info.X, "Y", info.Y, "Width", info.Width, "Height", info.Height, "crtc", crtc)
+	}
+
+	for i := range monitors {
+		crtcToMonitor[monitors[i].crtc] = &monitors[i]
 	}
 
 	/*dimensions, err := xproto.GetGeometry(X, xproto.Drawable(root)).Reply()
@@ -638,49 +642,407 @@ func (wm *WindowManager) reload(focused xproto.ButtonPressEvent) {
 	wm.fitToLayout()
 }
 
-func (wm *WindowManager) positionMonitors() {
+func (wm *WindowManager) setCrtc(crtc randr.Crtc, X, Y int16, mode randr.Mode, outputs []randr.Output) bool {
+	reply, err := randr.SetCrtcConfig(wm.conn, crtc, 0, 0, X, Y, mode, randr.RotationRotate0, outputs).Reply()
+	if err != nil || reply == nil || reply.Status != randr.SetConfigSuccess {
+		slog.Error("Couldn't set crtc")
+		return false
+	}
+	return true
+}
+
+func (wm *WindowManager) enableConnectedMonitors() bool {
 	resources, err := randr.GetScreenResources(wm.conn, wm.root).Reply()
 	if err != nil {
-		slog.Error("Couldn't get resources", "error:", err)
+		slog.Error("Couldn't get screen resources")
+		return false
+	}
+
+	enabledAny := false
+	for {
+		shouldquit := true
+		active := map[randr.Crtc]bool{}
+		furthestRight := 0
+		YPosForFurthestRight := 0
+		furthestDown := 0
+		// Here we also want to find the crtc position for the monitor that is furthest right
+		for _, crtc := range resources.Crtcs {
+			info, err := randr.GetCrtcInfo(wm.conn, crtc, 0).Reply()
+			if err != nil {
+				slog.Error("Could not get info for crtc")
+				continue
+			}
+
+			if info.Width == 0 || info.Height == 0 || info.Mode == 0 {
+				continue
+			}
+			active[crtc] = true
+			if info.X+int16(info.Width) > int16(furthestRight) {
+				furthestRight = int(info.X) + int(info.Width)
+				YPosForFurthestRight = int(info.Y)
+			}
+			if info.Y+int16(info.Height) > int16(furthestDown) {
+				furthestDown = int(info.Y) + int(info.Height)
+			}
+		}
+		for _, out := range resources.Outputs {
+			info, err := randr.GetOutputInfo(wm.conn, out, 0).Reply()
+			if err != nil {
+				slog.Error("Could not get info for output")
+				continue
+			}
+
+			if info.Connection != randr.ConnectionConnected || len(info.Modes) == 0 || (info.Crtc != 0 && active[info.Crtc]) {
+				slog.Info("Output not correct or already has active crtc", string(info.Name), "Connected?", info.Connection == randr.ConnectionConnected)
+				continue
+			}
+
+			crtc := info.Crtc
+			if info.Crtc == 0 || active[info.Crtc] {
+				for _, ic := range info.Crtcs {
+					if !active[ic] {
+						crtc = ic
+						break
+					}
+				}
+			}
+
+			if crtc == 0 {
+				slog.Error("Couldn't find free crtc")
+				continue
+			}
+
+			var mode randr.Mode = 0
+			var modeW, modeH int16
+			for _, candidate := range info.Modes {
+				for _, rm := range resources.Modes {
+					if rm.Id == uint32(candidate) {
+						mode = candidate
+						modeW, modeH = int16(rm.Width), int16(rm.Height)
+						break
+					}
+				}
+				if mode != 0 {
+					break
+				}
+			}
+
+			if mode == 0 || modeW == 0 || modeH == 0 {
+				slog.Error("Couldn't find mode")
+				continue
+			}
+
+			x := furthestRight
+			y := YPosForFurthestRight
+
+			screenW := furthestRight + int(modeW)
+			screenH := max(furthestDown, y+int(modeH))
+
+			screenWMM := 0
+			screenHMM := 0
+			for _, output := range resources.Outputs {
+				info, err := randr.GetOutputInfo(wm.conn, output, 0).Reply()
+				if err != nil {
+					slog.Error("Couldn't get output info")
+					continue
+				}
+				if (info.Crtc != 0 && active[info.Crtc]) || out == output {
+					screenWMM += int(info.MmWidth)
+					screenHMM += int(info.MmHeight)
+				}
+			}
+
+			err = randr.SetScreenSizeChecked(wm.conn, wm.root, uint16(screenW), uint16(screenH), uint32(screenWMM), uint32(screenHMM)).Check()
+			if err != nil {
+				slog.Error("Couldn't set screen size")
+				continue
+			}
+
+			slog.Info("Setting crtc (in enablemonitors)", x, y)
+			if !wm.setCrtc(crtc, int16(x), int16(y), mode, []randr.Output{out}) {
+				slog.Error("Could not set crtc config")
+				continue
+			}
+
+			enabledAny = true
+			shouldquit = false
+
+			resources, err = randr.GetScreenResources(wm.conn, wm.root).Reply()
+			if err != nil || resources == nil {
+				shouldquit = true
+			}
+
+			break
+		}
+
+		if shouldquit {
+			break
+		}
+	}
+	return enabledAny
+}
+
+func (wm *WindowManager) currCrtc() randr.Crtc {
+	if wm.currMonitor == nil {
+		return 0
+	}
+	return wm.currMonitor.crtc
+}
+
+func (wm *WindowManager) newMonitor() Monitor {
+	workspaces := make([]Workspace, 10)
+	for i := range workspaces {
+		workspaces[i] = Workspace{
+			windowList:    []*Window{},
+			tiling:        false,
+			detachTiling:  false,
+			layoutIndex:   0,
+			resized:       false,
+			resizedLayout: ResizeLayout{},
+		}
+	}
+
+	return Monitor{Workspaces: workspaces, workspaceIndex: 0, lastWorkspaceIndex: 0, CurrWorkspace: &workspaces[0], layoutIndex: 0, tiling: false}
+}
+
+func (wm *WindowManager) rebuildMonPointers(currCrtc randr.Crtc) {
+	wm.crtcToMonitor = make(map[randr.Crtc]*Monitor, len(wm.monitors))
+	for i := range wm.monitors {
+		wm.crtcToMonitor[wm.monitors[i].crtc] = &wm.monitors[i]
+	}
+
+	if len(wm.monitors) == 0 {
+		wm.currMonitor = nil
 		return
 	}
 
-	count := 0
-	for i, crtc := range resources.Crtcs {
-		info, err := randr.GetCrtcInfo(wm.conn, crtc, 0).Reply()
-		if err != nil {
+	if currCrtc == 0 {
+		wm.currMonitor = &wm.monitors[0]
+		return
+	}
+	for i := range wm.monitors {
+		if wm.monitors[i].crtc == currCrtc {
+			wm.currMonitor = &wm.monitors[i]
+			return
+		}
+	}
+	wm.currMonitor = &wm.monitors[0]
+}
+
+func (wm *WindowManager) MigrateWindows(src *Monitor, dst *Monitor) {
+	if src == dst || len(dst.Workspaces) == 0 {
+		return
+	}
+	for wsIdx := range src.Workspaces {
+		if len(src.Workspaces[wsIdx].windowList) == 0 {
 			continue
 		}
+		dstWs := &dst.Workspaces[wsIdx]
+		for _, win := range src.Workspaces[wsIdx].windowList {
+			dstWs.windowList = append(dstWs.windowList, win)
+			// If the window is currently unmapped and it should be mapped if it is being moved to dst curr workspace then map it
+			// Conversely, if the window is currently mapped but shouldn't be (not on dst curr workspacec) then unmap it
+			if wsIdx == dst.workspaceIndex && wsIdx != src.workspaceIndex {
+				if err := xproto.MapWindowChecked(wm.conn, win.id).Check(); err != nil {
+					slog.Error("Couldn't map migrated window", "window", win.id, "error", err)
+				}
+			} else if wsIdx != dst.workspaceIndex && wsIdx == src.workspaceIndex {
+				wm.ignoreNextUnmap(win.id)
+				if err := xproto.UnmapWindowChecked(wm.conn, win.id).Check(); err != nil {
+					slog.Error("Couldn't unmap migrated window", "window", win.id, "error", err)
+				}
+			}
+		}
+		src.Workspaces[wsIdx].windowList = []*Window{}
+	}
+}
+
+func (wm *WindowManager) reconcileMonitors(resources *randr.GetScreenResourcesReply) []randr.Crtc {
+	slog.Info("reconciling monitors")
+	type crtcinfo struct {
+		c    randr.Crtc
+		info *randr.GetCrtcInfoReply
+	}
+	active := []crtcinfo{}
+	for _, crtc := range resources.Crtcs {
+		info, err := randr.GetCrtcInfo(wm.conn, crtc, 0).Reply()
+		if err != nil {
+			slog.Error("Couldn't get crtc info")
+			continue
+		}
+
 		if info.Width == 0 || info.Height == 0 || info.Mode == 0 {
 			continue
 		}
 
-		var X, Y int
-		if len(wm.config.Monitors) < count {
-			X, Y = int(wm.monitors[len(wm.monitors)-1].X+int16(wm.monitors[len(wm.monitors)-1].Width)), int(wm.monitors[len(wm.monitors)-1].Y)
-		} else {
-			X, Y = wm.config.Monitors[i].X, wm.config.Monitors[i].Y
+		outputs := info.Outputs
+		found := false
+		for _, out := range outputs {
+			info, err := randr.GetOutputInfo(wm.conn, out, 0).Reply()
+			if err != nil || info == nil {
+				continue
+			}
+
+			if info.Connection == randr.ConnectionConnected {
+				found = true
+				break
+			}
 		}
 
-		randr.SetCrtcConfig(wm.conn, crtc, 0, 0, int16(X), int16(Y), info.Mode, info.Rotation, info.Outputs)
-		wm.monitors[count].X = int16(X)
-		wm.monitors[count].Y = int16(Y)
-		count++
+		if found {
+			active = append(active, crtcinfo{c: crtc, info: info})
+		}
+
 	}
 
+	if len(active) == 0 {
+		return nil
+	}
+
+	mons := wm.monitors
+	currCrtc := wm.currCrtc()
+	monCrtcToInd := map[randr.Crtc]int{}
+	for i, mon := range mons {
+		if mon.crtc != 0 {
+			monCrtcToInd[mon.crtc] = i
+		}
+	}
+
+	next := make([]Monitor, 0, len(active))
+	added := []randr.Crtc{}
+	kept := map[int]bool{}
+	for _, a := range active {
+		if idx, ok := monCrtcToInd[a.c]; ok {
+			slog.Info("Keeping monitor", a.info.X, a.info.Y)
+			mon := mons[idx]
+			mon.X = a.info.X
+			mon.Y = a.info.Y
+			mon.Width = a.info.Width
+			mon.Height = a.info.Height
+			mon.crtc = a.c
+			kept[idx] = true
+			next = append(next, mon)
+			continue
+		}
+
+		mon := wm.newMonitor()
+		mon.X = a.info.X
+		mon.Width = a.info.Width
+		mon.Y = a.info.Y
+		mon.Height = a.info.Height
+		mon.crtc = a.c
+		next = append(next, mon)
+		added = append(added, a.c)
+	}
+
+	for i := range mons {
+		if kept[i] {
+			continue
+		}
+		slog.Info("Migrating windows")
+		wm.MigrateWindows(&mons[i], &next[0])
+	}
+
+	wm.monitors = next
+	wm.rebuildMonPointers(currCrtc)
+	return added
+}
+
+func (wm *WindowManager) reloadMonitors(canTile bool) {
+	slog.Info("Reloading monitors")
+	resources, err := randr.GetScreenResources(wm.conn, wm.root).Reply()
+	if err != nil {
+		return
+	}
+
+	slog.Info("Enabling connected monitors")
+	if wm.enableConnectedMonitors() {
+		resources, err = randr.GetScreenResources(wm.conn, wm.root).Reply()
+		if err != nil {
+			return
+		}
+	}
+
+	crtc := wm.currCrtc()
+	added := wm.reconcileMonitors(resources)
+	if len(wm.config.Monitors) != 0 {
+		wm.positionMonitors()
+	} else {
+		wm.updateScreenSize(resources)
+	}
+
+	for _, a := range added {
+		idx := wm.monIndFromCrtc(a)
+		if idx == -1 {
+			continue
+		}
+		wm.currMonitor = &wm.monitors[idx]
+		if canTile && wm.config.StartTiling && !wm.currMonitor.tiling {
+			wm.toggleTiling()
+		}
+	}
+
+	for i := range wm.monitors {
+		if !wm.monitors[i].CurrWorkspace.tiling {
+			continue
+		}
+		wm.currMonitor = &wm.monitors[i]
+		wm.createTilingSpace()
+		wm.fitToLayout()
+	}
+
+	if idx := wm.monIndFromCrtc(crtc); idx != -1 {
+		wm.currMonitor = &wm.monitors[idx]
+	} else if len(wm.monitors) > 0 {
+		wm.currMonitor = &wm.monitors[0]
+	}
+
+	if wm.currMonitor != nil {
+		wm.setNetWorkArea()
+	}
+}
+
+func (wm *WindowManager) monIndFromCrtc(c randr.Crtc) int {
+	for i, mon := range wm.monitors {
+		if mon.crtc == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func (wm *WindowManager) updateScreenSize(resources *randr.GetScreenResourcesReply) {
+	if resources == nil {
+		return
+	}
 	widths := 0
 	heights := 0
 	for _, mon := range wm.monitors {
-		widths += int(mon.Width)
-		heights += int(mon.Height)
+		right := int(mon.Width) + int(mon.X)
+		bottom := int(mon.Height) + int(mon.Y)
+		if right > int(widths) {
+			widths = int(right)
+		}
+
+		if bottom > int(heights) {
+			heights = int(bottom)
+		}
 	}
 
 	widthsMM := 0
 	heightsMM := 0
 	for _, out := range resources.Outputs {
-		info, _ := randr.GetOutputInfo(wm.conn, out, 0).Reply()
+		info, err := randr.GetOutputInfo(wm.conn, out, 0).Reply()
+		if err != nil || info == nil || info.Crtc == 0 {
+			continue
+		}
 		widthsMM += int(info.MmWidth)
 		heightsMM += int(info.MmHeight)
+	}
+
+	geom, err := xproto.GetGeometry(wm.conn, xproto.Drawable(wm.root)).Reply()
+	if err == nil && int(geom.Width) == widths && int(geom.Height) == heights {
+		return
 	}
 
 	err = randr.SetScreenSizeChecked(
@@ -694,6 +1056,59 @@ func (wm *WindowManager) positionMonitors() {
 	if err != nil {
 		slog.Error("Couldnt set screen size", "error", err)
 	}
+}
+
+func (wm *WindowManager) positionMonitors() {
+	resources, err := randr.GetScreenResources(wm.conn, wm.root).Reply()
+	if err != nil {
+		slog.Error("Couldn't get resources", "error:", err)
+		return
+	}
+
+	currCrtc := wm.currCrtc()
+
+	count := 0
+	prevX, prevY, prevWidth := 0, 0, 0
+	for _, crtc := range resources.Crtcs {
+		info, err := randr.GetCrtcInfo(wm.conn, crtc, 0).Reply()
+		if err != nil {
+			continue
+		}
+		if info.Width == 0 || info.Height == 0 || info.Mode == 0 {
+			continue
+		}
+
+		idx := wm.monIndFromCrtc(crtc)
+		if idx == -1 {
+			continue
+		}
+
+		var X, Y int
+		if count < len(wm.config.Monitors) {
+			X, Y = wm.config.Monitors[count].X, wm.config.Monitors[count].Y
+		} else {
+			X, Y = prevX+prevWidth, prevY
+		}
+
+		if int(info.X) != X || int(info.Y) != Y {
+			reply, err := randr.SetCrtcConfig(wm.conn, crtc, 0, 0, int16(X), int16(Y), info.Mode, info.Rotation, info.Outputs).Reply()
+			if err != nil || reply == nil || reply.Status != randr.SetConfigSuccess {
+				slog.Error("Couldn't set crtc config")
+				prevX, prevY, prevWidth = int(info.X), int(info.Y), int(info.Width)
+				continue
+			}
+		}
+		wm.monitors[idx].X = int16(X)
+		wm.monitors[idx].Y = int16(Y)
+		wm.monitors[idx].crtc = crtc
+		wm.monitors[idx].Width = info.Width
+		wm.monitors[idx].Height = info.Height
+		prevX, prevY, prevWidth = X, Y, int(info.Width)
+		count++
+	}
+
+	wm.rebuildMonPointers(currCrtc)
+	wm.updateScreenSize(resources)
 }
 
 func (wm *WindowManager) pointerToWindow(window xproto.Window) error {
@@ -748,9 +1163,7 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 	// retrieve config and set values
 	cfg := wm.createConfig(false)
 	wm.config = cfg
-	if len(wm.config.Monitors) != 0 {
-		wm.positionMonitors()
-	}
+	wm.reloadMonitors(false)
 	if wm.config.StartTiling {
 		cm := wm.currMonitor
 		for i := range wm.monitors {
@@ -936,7 +1349,11 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 		}
 		switch ev := event.(type) {
 		case randr.NotifyEvent:
-			fmt.Println("RANDR NOTIFY", ev)
+			wm.reloadMonitors(true)
+
+		case randr.ScreenChangeNotifyEvent:
+			slog.Info("Screen change notify")
+			wm.reloadMonitors(true)
 
 		case xproto.ButtonPressEvent:
 			// set values on current window, used later with moving and resizing
@@ -1008,9 +1425,9 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 			// full screen then do some simple maths to move and resize
 
 			fmt.Println("X:", ev.RootX, "Y:", ev.RootY)
-			for _, mon := range wm.monitors {
+			for i, mon := range wm.monitors {
 				if ev.RootX >= mon.X && ev.RootX <= mon.X+int16(mon.Width) && ev.RootY >= mon.Y && ev.RootY <= mon.Y+int16(mon.Height) {
-					wm.currMonitor = &mon
+					wm.currMonitor = &wm.monitors[i]
 					break
 				}
 			}
@@ -1421,6 +1838,7 @@ func (wm *WindowManager) Run() { //nolint:cyclop
 										[]uint32{xproto.StackModeAbove},
 									)
 									remove(&wm.currMonitor.CurrWorkspace.windowList, w)
+									wm.fitToLayout()
 								}
 							}
 							switch kb.Key {
@@ -1658,6 +2076,7 @@ func (wm *WindowManager) moveWindowToMonitor(startmon, endmon *Monitor, child xp
 		Client: child,
 	})
 	remove(&startmon.CurrWorkspace.windowList, child)
+	wm.setWindowDesktop(child, uint32(endmon.workspaceIndex))
 	wm.currMonitor = startmon
 	wm.fitToLayout()
 	wm.currMonitor = endmon
@@ -2003,8 +2422,7 @@ func (wm *WindowManager) fitToLayout() {
 			wm.configureWindow(WindowData.id, int(X), int(Y), int(Width), int(Height))
 		} else {
 			layoutWindow := layout.Windows[i]
-			// because we use percentages we have to times the width and height of the tiling space to get the raw
-			// value, it is simple maths to do the gap, I shouldn't have to explain it
+			// because we use percentages we have to times the width and height of the tiling space to get the raw value
 			X := wm.currMonitor.TilingSpace.X + int((float64(wm.currMonitor.TilingSpace.Width) * layoutWindow.XPercentage)) + int(wm.config.Gap)
 			Y := wm.currMonitor.TilingSpace.Y + int((float64(wm.currMonitor.TilingSpace.Height) * layoutWindow.YPercentage)) + int(wm.config.Gap)
 			Width := (float64(wm.currMonitor.TilingSpace.Width) * layoutWindow.WidthPercentage) - float64(wm.config.Gap*2)
